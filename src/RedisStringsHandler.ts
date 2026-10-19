@@ -405,7 +405,7 @@ export default class RedisStringsHandler {
         database,
         querySize: revalidateTagQuerySize,
         filterKeys,
-        customizedSync: { withoutOrphanCleanup: true },
+        customizedSync: { fieldsAreNotRedisKeys: true },
         resyncIntervalMs:
           avgResyncIntervalMs +
           avgResyncIntervalMs / 10 +
