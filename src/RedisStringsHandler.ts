@@ -4,13 +4,18 @@ import { DeduplicatedRequestHandler } from './DeduplicatedRequestHandler';
 import { debug, isEnvFlagEnabled } from './utils/debug';
 import { CacheValueSerializer, jsonCacheValueSerializer } from './serializer';
 import { resolveCacheEntryTtlSeconds } from './utils/cacheTtl';
-import { shouldDeferRedisConnection } from './utils/redisConnection';
+import {
+  type Client,
+  redisErrorHandler,
+  shouldDeferRedisConnection,
+} from './utils/redisConnection';
 import { AbortableGet, createAbortableGet } from './utils/abortableGet';
 import { RedisTimeoutError, untilDeadline } from './utils/deadline';
 import { clusterSafeUnlink } from './utils/clusterSafeUnlink';
 import { compareAndUnlink } from './utils/compareAndUnlink';
 
-export type Client = ReturnType<typeof createClient>;
+// Re-exported for imports that used this module before.
+export { type Client, redisErrorHandler };
 
 export type CacheControl = {
   revalidate: number | false;
@@ -105,25 +110,9 @@ export type SetCacheValue =
     }
   | null;
 
-export function redisErrorHandler<T extends Promise<unknown>>(
-  debugInfo: string,
-  redisCommandResult: T,
-): T {
-  const beforeTimestamp = performance.now();
-  return redisCommandResult.catch((error) => {
-    console.error(
-      'Redis command error',
-      (performance.now() - beforeTimestamp).toFixed(2),
-      'ms',
-      debugInfo,
-      error,
-    );
-    throw error;
-  }) as T;
-}
-
 if (isEnvFlagEnabled('DEBUG_CACHE_HANDLER')) {
-  // This is a test to check if the event loop is lagging. If it lags, increase CPU of container
+  // This is a test to check if the event loop is lagging. If it lags, increase CPU of container.
+  // unref() so that this probe does not keep the process alive.
   setInterval(() => {
     const start = performance.now();
     setImmediate(() => {
