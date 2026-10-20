@@ -4,6 +4,7 @@ import {
   createRedisSubscriptions,
   syncChannelName,
 } from './utils/redisSubscriptions';
+import { resolveSharedOptions, resyncDelay } from './utils/options';
 import {
   DeduplicatedRequestHandler,
   syncDeduplicationCache,
@@ -323,39 +324,31 @@ export default class RedisStringsHandler {
   private redisConnectionDeferred: boolean;
   private revalidateTagDeleteConcurrency: number;
 
-  constructor({
-    redisUrl = process.env.REDIS_URL
-      ? process.env.REDIS_URL
-      : process.env.REDISHOST
-        ? `redis://${process.env.REDISHOST}:${process.env.REDISPORT}`
-        : 'redis://localhost:6379',
-    database = process.env.VERCEL_ENV === 'production' ? 0 : 1,
-    keyPrefix = process.env.KEY_PREFIX ||
-      process.env.VERCEL_URL ||
-      'UNDEFINED_URL_',
-    sharedTagsKey = '__sharedTags__',
-    getTimeoutMs = process.env.REDIS_COMMAND_TIMEOUT_MS
-      ? (Number.parseInt(process.env.REDIS_COMMAND_TIMEOUT_MS) ?? 500)
-      : 500,
-    writeTimeoutMs = process.env.REDIS_WRITE_TIMEOUT_MS
-      ? Number.parseInt(process.env.REDIS_WRITE_TIMEOUT_MS) || getTimeoutMs
-      : getTimeoutMs,
-    revalidateTagQuerySize = 250,
-    avgResyncIntervalMs = 60 * 60 * 1_000,
-    redisGetDeduplication = true,
-    inMemoryCachingTime = 10_000,
-    defaultStaleAge = 60 * 60 * 24 * 14,
-    estimateExpireAge = (staleAge) =>
-      process.env.VERCEL_ENV === 'production' ? staleAge * 2 : staleAge * 1.2,
-    killContainerOnErrorThreshold = process.env
-      .KILL_CONTAINER_ON_ERROR_THRESHOLD
-      ? (Number.parseInt(process.env.KILL_CONTAINER_ON_ERROR_THRESHOLD) ?? 0)
-      : 0,
-    revalidateTagDeleteConcurrency = 16,
-    socketOptions,
-    clientOptions,
-    valueSerializer = jsonCacheValueSerializer,
-  }: CreateRedisStringsHandlerOptions) {
+  constructor(options: CreateRedisStringsHandlerOptions) {
+    const {
+      redisUrl,
+      database,
+      getTimeoutMs,
+      writeTimeoutMs,
+      revalidateTagQuerySize,
+      avgResyncIntervalMs,
+      redisGetDeduplication,
+      inMemoryCachingTime,
+      killContainerOnErrorThreshold,
+      socketOptions,
+      clientOptions,
+    } = resolveSharedOptions(options);
+    const {
+      keyPrefix = process.env.KEY_PREFIX ||
+        process.env.VERCEL_URL ||
+        'UNDEFINED_URL_',
+      sharedTagsKey = '__sharedTags__',
+      defaultStaleAge = 60 * 60 * 24 * 14,
+      estimateExpireAge = (staleAge) =>
+        process.env.VERCEL_ENV === 'production' ? staleAge * 2 : staleAge * 1.2,
+      valueSerializer = jsonCacheValueSerializer,
+      revalidateTagDeleteConcurrency = 16,
+    } = options;
     this.errorBudget = new ErrorBudget(killContainerOnErrorThreshold, () =>
       disconnectAndExit(this.client),
     );
@@ -402,10 +395,7 @@ export default class RedisStringsHandler {
         database,
         querySize: revalidateTagQuerySize,
         filterKeys,
-        resyncIntervalMs:
-          avgResyncIntervalMs -
-          avgResyncIntervalMs / 10 +
-          Math.random() * (avgResyncIntervalMs / 10),
+        resyncIntervalMs: resyncDelay(avgResyncIntervalMs, 'before'),
       });
 
       this.revalidatedTagsMap = new SyncedMap<number>({
@@ -417,10 +407,7 @@ export default class RedisStringsHandler {
         querySize: revalidateTagQuerySize,
         filterKeys,
         customizedSync: { fieldsAreNotRedisKeys: true },
-        resyncIntervalMs:
-          avgResyncIntervalMs +
-          avgResyncIntervalMs / 10 +
-          Math.random() * (avgResyncIntervalMs / 10),
+        resyncIntervalMs: resyncDelay(avgResyncIntervalMs, 'after'),
       });
 
       const redisGet = createAbortableGet(this.client);
