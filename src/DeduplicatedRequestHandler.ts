@@ -15,6 +15,7 @@ export class DeduplicatedRequestHandler<
   K,
 > {
   private inMemoryDeduplicationCache = new Map<string, Promise<K>>();
+  private expiryTimers = new Set<ReturnType<typeof setTimeout>>();
   private cachingTimeMs: number;
   private fn: T;
 
@@ -31,6 +32,13 @@ export class DeduplicatedRequestHandler<
   /** Removes all entries on this instance only. */
   clearLocal(): void {
     this.inMemoryDeduplicationCache.clear();
+  }
+
+  /** Removes all entries and stops their expiry timers. */
+  close(): void {
+    for (const timer of this.expiryTimers) clearTimeout(timer);
+    this.expiryTimers.clear();
+    this.clearLocal();
   }
 
   /**
@@ -68,7 +76,8 @@ export class DeduplicatedRequestHandler<
     entry: WeakRef<Promise<K>>,
     afterMs = this.cachingTimeMs,
   ): void {
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      this.expiryTimers.delete(timer);
       const promise = entry.deref();
       if (!promise) return;
       debugVerbose(
@@ -79,6 +88,7 @@ export class DeduplicatedRequestHandler<
       );
       this.forget(key, promise);
     }, afterMs);
+    this.expiryTimers.add(timer);
   }
 
   /**
