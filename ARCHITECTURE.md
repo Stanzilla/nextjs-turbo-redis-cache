@@ -167,7 +167,7 @@ In a single Next.js request, the same cache key can be read multiple times (e.g.
 
 ### Seed on Set
 
-When `set()` stores a value in Redis, it also **seeds** the deduplication cache with the serialized value. This means an immediately following `get()` is served from memory without hitting Redis at all.
+When `set()` stores a value in Redis, it also **seeds** the deduplication cache with the serialized value. This means a `get()` on this instance while the Redis `SET` runs is served from memory. After the `SET`, the key is deleted from the cache on every instance (see Peer invalidation below), so the next `get()` reads Redis once.
 
 ```mermaid
 sequenceDiagram
@@ -338,7 +338,7 @@ flowchart TD
 
 2. **Tag index** (RedisStringsHandler): After the Redis `SET` succeeds, the handler writes the tags of the key to `sharedTagsMap`. It writes them after every `SET`, also when the tags did not change, because the orphan cleanup of another instance can remove the field between the `SET` and the write. An untagged entry removes the membership of the entry it replaces. CacheComponentsHandler keeps no tag index, because `get()` checks the tags stored in each entry against `revalidatedTagsMap`.
 
-3. **Dedup cache seeding** (both handlers): The serialized value is immediately seeded into the `DeduplicatedRequestHandler`, so a following `get()` for the same key can be served from memory.
+3. **Dedup cache seeding** (both handlers): The serialized value is immediately seeded into the `DeduplicatedRequestHandler`, so a `get()` for the same key while the Redis `SET` runs is served from memory.
 
 4. **Stream handling** (CacheComponentsHandler): The `ReadableStream` from Next.js is tee'd – one branch is consumed to produce the stored base64 value, while the original stream is left intact for Next.js to continue using.
 
