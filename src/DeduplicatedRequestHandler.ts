@@ -29,6 +29,11 @@ export class DeduplicatedRequestHandler<
     for (const key of keys) this.inMemoryDeduplicationCache.delete(key);
   }
 
+  /** The cached promise for `key` on this instance, if there is one. */
+  cached(key: string): Promise<K> | undefined {
+    return this.inMemoryDeduplicationCache.get(key);
+  }
+
   /** Removes all entries on this instance only. */
   clearLocal(): void {
     this.inMemoryDeduplicationCache.clear();

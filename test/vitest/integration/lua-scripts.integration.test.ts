@@ -196,4 +196,28 @@ describe('Lua scripts on a real Redis', () => {
 
     expect(await compareAndUnlink(client, key, 'v1')).toBe(false);
   });
+
+  it('compareAndUnlink removes a large entry without sending it back or deleting a replacement', async () => {
+    const key = `${prefix}large`;
+    const html = 'é'.repeat(64 * 1024);
+    const old = JSON.stringify({ lastModified: 1, html: html + 'a' });
+    const replacement = JSON.stringify({ lastModified: 1, html: html + 'b' });
+    await client.set(key, replacement);
+
+    let sentBytes = 0;
+    const countingClient = {
+      eval: (...args: Parameters<Client['eval']>) => {
+        sentBytes += Buffer.byteLength(JSON.stringify(args));
+        return client.eval(...args);
+      },
+    };
+    expect(await compareAndUnlink(countingClient, key, old)).toBe(false);
+    expect(await client.get(key)).toBe(replacement);
+    expect(await compareAndUnlink(countingClient, key, replacement)).toBe(true);
+    expect(await client.exists(key)).toBe(0);
+    expect(await compareAndUnlink(countingClient, key, replacement)).toBe(
+      false,
+    );
+    expect(sentBytes).toBeLessThan(4096);
+  });
 });
