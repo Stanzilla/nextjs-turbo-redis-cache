@@ -1,7 +1,7 @@
 import { createClient, RedisClientOptions } from 'redis';
 import { SyncedMap } from './SyncedMap';
 import { DeduplicatedRequestHandler } from './DeduplicatedRequestHandler';
-import { debug } from './utils/debug';
+import { debug, isEnvFlagEnabled } from './utils/debug';
 import { CacheValueSerializer, jsonCacheValueSerializer } from './serializer';
 import { resolveCacheEntryTtlSeconds } from './utils/cacheTtl';
 import { shouldDeferRedisConnection } from './utils/redisConnection';
@@ -121,7 +121,7 @@ export function redisErrorHandler<T extends Promise<unknown>>(
   }) as T;
 }
 
-if (process.env.DEBUG_CACHE_HANDLER) {
+if (isEnvFlagEnabled('DEBUG_CACHE_HANDLER')) {
   // This is a test to check if the event loop is lagging. If it lags, increase CPU of container
   setInterval(() => {
     const start = performance.now();
@@ -190,6 +190,13 @@ export type CreateRedisStringsHandlerOptions = {
    * @default 1209600 (14 days)
    */
   defaultStaleAge?: number;
+  /** Maximum age in milliseconds for implicit tag records from `revalidatePath()`.
+   * After a successful `revalidateTag()`, a background pass checks up to 100
+   * records if no pass is in progress. Set the age above the longest cache
+   * entry lifetime. Removing a record too soon can make stale entries appear fresh.
+   * @default 0 (cleanup disabled)
+   */
+  revalidatedTagsMaxAgeMs?: number;
   /** Function to calculate expire age (redis TTL value) from stale age
    * @default Production: staleAge * 2, Other: staleAge * 1.2
    */
@@ -241,6 +248,7 @@ export type CreateRedisStringsHandlerOptions = {
 // bounded UNLINK workers. Batch the keys, and cap each message so a very
 // large tag cannot produce an unbounded pub/sub payload either.
 const LOCAL_CACHE_DELETE_BATCH_SIZE = 500;
+const TAG_CLEANUP_BATCH_SIZE = 100;
 
 // Identifier prefix used by Next.js to mark automatically generated cache tags
 // These tags are created internally by Next.js for route-based invalidation
@@ -295,6 +303,9 @@ export default class RedisStringsHandler {
   private redisGetDeduplication: boolean;
   private inMemoryCachingTime: number;
   private defaultStaleAge: number;
+  private revalidatedTagsMaxAgeMs: number;
+  private tagCleanupIterator?: IterableIterator<[string, number]>;
+  private tagCleanupPending = false;
   private estimateExpireAge: (staleAge: number) => number;
   private killContainerOnErrorThreshold: number;
   private valueSerializer: CacheValueSerializer;
@@ -323,6 +334,7 @@ export default class RedisStringsHandler {
     redisGetDeduplication = true,
     inMemoryCachingTime = 10_000,
     defaultStaleAge = 60 * 60 * 24 * 14,
+    revalidatedTagsMaxAgeMs = 0,
     estimateExpireAge = (staleAge) =>
       process.env.VERCEL_ENV === 'production' ? staleAge * 2 : staleAge * 1.2,
     killContainerOnErrorThreshold = process.env
@@ -339,6 +351,7 @@ export default class RedisStringsHandler {
       this.redisGetDeduplication = redisGetDeduplication;
       this.inMemoryCachingTime = inMemoryCachingTime;
       this.defaultStaleAge = defaultStaleAge;
+      this.revalidatedTagsMaxAgeMs = revalidatedTagsMaxAgeMs;
       this.estimateExpireAge = estimateExpireAge;
       this.killContainerOnErrorThreshold = killContainerOnErrorThreshold;
       this.revalidateTagDeleteConcurrency = Math.max(
@@ -828,12 +841,12 @@ export default class RedisStringsHandler {
       // pre seed data into deduplicated get client. This will reduce redis load by not requesting
       // the same value from redis which was just set. It also replaces a cached miss, so that reads
       // on this instance during the redis SET do not return the old result.
-      if (this.redisGetDeduplication) {
-        this.redisDeduplicationHandler.seedRequestReturn(
-          key,
-          serializedCacheEntry,
-        );
-      }
+      const seed = this.redisGetDeduplication
+        ? this.redisDeduplicationHandler.seedRequestReturn(
+            key,
+            serializedCacheEntry,
+          )
+        : undefined;
 
       const expireAt = resolveCacheEntryTtlSeconds(ctx, data, {
         estimateExpireAge: this.estimateExpireAge,
@@ -850,6 +863,12 @@ export default class RedisStringsHandler {
           ...(expireAt ? { EX: expireAt } : {}),
         }),
       );
+      // Redis did not store the value, so reads must not get it from the seed.
+      if (seed) {
+        setOperation.catch(() =>
+          this.redisDeduplicationHandler.forget(key, seed),
+        );
+      }
 
       // When the new value is in redis, remove the old copy from the in-memory deduplication cache
       // of every instance. Otherwise the other instances serve the old value for up to inMemoryCachingTime.
@@ -959,6 +978,34 @@ export default class RedisStringsHandler {
         `Failed to clear ${errors.length} local read-cache batches`,
       );
     }
+  }
+
+  private scheduleTagCleanup() {
+    if (this.revalidatedTagsMaxAgeMs <= 0 || this.tagCleanupPending) return;
+
+    this.tagCleanupPending = true;
+    setImmediate(async () => {
+      try {
+        const cutoff = Date.now() - this.revalidatedTagsMaxAgeMs;
+        const expired: [string, number][] = [];
+        this.tagCleanupIterator ??= this.revalidatedTagsMap.entries();
+        for (let i = 0; i < TAG_CLEANUP_BATCH_SIZE; i++) {
+          const next = this.tagCleanupIterator.next();
+          if (next.done) {
+            this.tagCleanupIterator = undefined;
+            break;
+          }
+          if (next.value[1] < cutoff) expired.push(next.value);
+        }
+        if (expired.length > 0) {
+          await this.revalidatedTagsMap.expireTags(expired);
+        }
+      } catch (error) {
+        console.error('Error while removing old tag records:', error);
+      } finally {
+        this.tagCleanupPending = false;
+      }
+    });
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1094,6 +1141,7 @@ export default class RedisStringsHandler {
         Promise.all(writes),
         AbortSignal.timeout(this.writeTimeoutMs),
       );
+      this.scheduleTagCleanup();
       debug(
         'red',
         'RedisStringsHandler.revalidateTag() finished delete operations',
