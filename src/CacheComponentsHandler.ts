@@ -46,8 +46,9 @@ export interface CacheComponentsHandler {
   updateTags(tags: string[], durations?: { expire?: number }): Promise<void>;
 }
 
+// The JSON form in Redis. The value is the stream content as base64.
 type StoredCacheEntry = Omit<CacheComponentsEntry, 'value'> & {
-  value: Uint8Array | string;
+  value: string;
 };
 
 const REVALIDATED_TAGS_KEY = '__cacheComponents_revalidated_tags__';
@@ -86,9 +87,8 @@ async function streamToBuffer(
   return result;
 }
 
-function bufferToReadableStream(
-  buffer: Uint8Array,
-): ReadableStream<Uint8Array> {
+function decodeValue(base64: string): ReadableStream<Uint8Array> {
+  const buffer = new Uint8Array(Buffer.from(base64, 'base64'));
   return new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(buffer);
@@ -413,14 +413,9 @@ class RedisCacheComponentsHandler implements CacheComponentsHandler {
           return undefined;
         }
 
-        const valueBuffer =
-          typeof stored.value === 'string'
-            ? new Uint8Array(Buffer.from(stored.value, 'base64'))
-            : stored.value;
-
         const entry: CacheComponentsEntry = {
           ...stored,
-          value: bufferToReadableStream(valueBuffer),
+          value: decodeValue(stored.value),
         };
 
         if (
@@ -457,37 +452,21 @@ class RedisCacheComponentsHandler implements CacheComponentsHandler {
 
       const entry = await pendingEntry;
 
-      const buffer = await streamToBuffer(entry.value);
-
       const stored: StoredCacheEntry = {
-        value: Buffer.from(buffer).toString('base64'),
-        tags: entry.tags || [],
-        stale: entry.stale,
-        timestamp: entry.timestamp,
-        expire: entry.expire,
-        revalidate: entry.revalidate,
+        value: Buffer.from(await streamToBuffer(entry.value)).toString(
+          'base64',
+        ),
+        tags: Array.isArray(entry.tags) ? [...entry.tags] : [],
+        stale: Number(entry.stale),
+        timestamp: Number(entry.timestamp),
+        expire: Number(entry.expire),
+        revalidate: Number(entry.revalidate),
       };
+      const serialized = JSON.stringify(stored);
 
-      let serialized: string;
-      try {
-        const cleanStored = {
-          value: stored.value,
-          tags: Array.isArray(stored.tags) ? [...stored.tags] : [],
-          stale: Number(stored.stale),
-          timestamp: Number(stored.timestamp),
-          expire: Number(stored.expire),
-          revalidate: Number(stored.revalidate),
-        };
-        serialized = JSON.stringify(cleanStored);
-      } catch (jsonError) {
-        console.error('JSON.stringify error:', jsonError);
-        console.error('Stored object:', stored);
-        throw jsonError;
-      }
-
-      if (this.redisGetDeduplication) {
-        this.redisDeduplicationHandler.seedRequestReturn(cacheKey, serialized);
-      }
+      const seed = this.redisGetDeduplication
+        ? this.redisDeduplicationHandler.seedRequestReturn(cacheKey, serialized)
+        : undefined;
 
       // expire is already a duration in seconds, use it directly
       const ttlSeconds =
@@ -507,6 +486,12 @@ class RedisCacheComponentsHandler implements CacheComponentsHandler {
           ...(ttlSeconds ? { EX: ttlSeconds } : {}),
         }),
       );
+      // Redis did not store the value, so reads must not get it from the seed.
+      if (seed) {
+        setOperation.catch(() =>
+          this.redisDeduplicationHandler.forget(cacheKey, seed),
+        );
+      }
 
       let tagsOperation: Promise<void> | undefined;
       const tags = stored.tags || [];
