@@ -1,7 +1,7 @@
 import { createClient, RedisClientOptions } from 'redis';
 import { SyncedMap } from './SyncedMap';
 import { DeduplicatedRequestHandler } from './DeduplicatedRequestHandler';
-import { debug } from './utils/debug';
+import { debug, isEnvFlagEnabled } from './utils/debug';
 import { CacheValueSerializer, jsonCacheValueSerializer } from './serializer';
 import { resolveCacheEntryTtlSeconds } from './utils/cacheTtl';
 import { shouldDeferRedisConnection } from './utils/redisConnection';
@@ -121,7 +121,7 @@ export function redisErrorHandler<T extends Promise<unknown>>(
   }) as T;
 }
 
-if (process.env.DEBUG_CACHE_HANDLER) {
+if (isEnvFlagEnabled('DEBUG_CACHE_HANDLER')) {
   // This is a test to check if the event loop is lagging. If it lags, increase CPU of container
   setInterval(() => {
     const start = performance.now();
@@ -276,6 +276,18 @@ const SUPPORTED_SET_KINDS = [
   'REDIRECT',
   'FETCH',
 ] as const;
+
+/**
+ * Returns why a deserialized entry cannot be served, or undefined if it can.
+ * `value: null` is valid: the Pages Router stores `notFound: true` results as
+ * an entry with a null value.
+ */
+function malformedCacheEntryReason(entry: CacheEntry): string | undefined {
+  if (!Array.isArray(entry.tags)) return 'missing tags';
+  if (entry.value === undefined) return 'missing value';
+  if (!Number.isFinite(entry.lastModified)) return 'missing lastModified';
+  return undefined;
+}
 
 let killContainerOnErrorCount: number = 0;
 export default class RedisStringsHandler {
@@ -618,32 +630,16 @@ export default class RedisStringsHandler {
         return null;
       }
 
-      if (!cacheEntry?.tags) {
+      const malformed = malformedCacheEntryReason(cacheEntry);
+      if (malformed) {
+        // Without tags or lastModified the staleness checks below cannot
+        // run, so a malformed entry is a miss. It is not an error.
         console.warn(
-          'RedisStringsHandler.get() called with',
-          key,
-          ctx,
-          'cacheEntry is mall formed (missing tags)',
+          'RedisStringsHandler.get() cacheEntry is malformed, treating as cache miss',
+          this.keyPrefix + key,
+          malformed,
         );
-      }
-      // value === null is a legitimate entry: the Pages Router stores
-      // `notFound: true` results as a cache entry with a null value.
-      // Only an absent value indicates a malformed entry.
-      if (cacheEntry?.value === undefined) {
-        console.warn(
-          'RedisStringsHandler.get() called with',
-          key,
-          ctx,
-          'cacheEntry is mall formed (missing value)',
-        );
-      }
-      if (!cacheEntry?.lastModified) {
-        console.warn(
-          'RedisStringsHandler.get() called with',
-          key,
-          ctx,
-          'cacheEntry is mall formed (missing lastModified)',
-        );
+        return null;
       }
 
       const tagsToCheckForRevalidation =
@@ -828,12 +824,12 @@ export default class RedisStringsHandler {
       // pre seed data into deduplicated get client. This will reduce redis load by not requesting
       // the same value from redis which was just set. It also replaces a cached miss, so that reads
       // on this instance during the redis SET do not return the old result.
-      if (this.redisGetDeduplication) {
-        this.redisDeduplicationHandler.seedRequestReturn(
-          key,
-          serializedCacheEntry,
-        );
-      }
+      const seed = this.redisGetDeduplication
+        ? this.redisDeduplicationHandler.seedRequestReturn(
+            key,
+            serializedCacheEntry,
+          )
+        : undefined;
 
       const expireAt = resolveCacheEntryTtlSeconds(ctx, data, {
         estimateExpireAge: this.estimateExpireAge,
@@ -850,6 +846,12 @@ export default class RedisStringsHandler {
           ...(expireAt ? { EX: expireAt } : {}),
         }),
       );
+      // Redis did not store the value, so reads must not get it from the seed.
+      if (seed) {
+        setOperation.catch(() =>
+          this.redisDeduplicationHandler.forget(key, seed),
+        );
+      }
 
       // When the new value is in redis, remove the old copy from the in-memory deduplication cache
       // of every instance. Otherwise the other instances serve the old value for up to inMemoryCachingTime.
