@@ -1,13 +1,14 @@
 import { createClient, RedisClientOptions } from 'redis';
 import { SyncedMap } from './SyncedMap';
 import { DeduplicatedRequestHandler } from './DeduplicatedRequestHandler';
-import { debug } from './utils/debug';
+import { debug, isEnvFlagEnabled } from './utils/debug';
 import { CacheValueSerializer, jsonCacheValueSerializer } from './serializer';
 import { resolveCacheEntryTtlSeconds } from './utils/cacheTtl';
 import { shouldDeferRedisConnection } from './utils/redisConnection';
 import { AbortableGet, createAbortableGet } from './utils/abortableGet';
 import { RedisTimeoutError, untilDeadline } from './utils/deadline';
 import { clusterSafeUnlink } from './utils/clusterSafeUnlink';
+import { compareAndUnlink } from './utils/compareAndUnlink';
 
 export type Client = ReturnType<typeof createClient>;
 
@@ -121,7 +122,7 @@ export function redisErrorHandler<T extends Promise<unknown>>(
   }) as T;
 }
 
-if (process.env.DEBUG_CACHE_HANDLER) {
+if (isEnvFlagEnabled('DEBUG_CACHE_HANDLER')) {
   // This is a test to check if the event loop is lagging. If it lags, increase CPU of container
   setInterval(() => {
     const start = performance.now();
@@ -283,6 +284,7 @@ export default class RedisStringsHandler {
   private sharedTagsMap: SyncedMap<string[]>;
   private revalidatedTagsMap: SyncedMap<number>;
   private inMemoryDeduplicationCache: SyncedMap<Promise<string | null>>;
+  private readonly staleReads = new WeakSet<Promise<string | null>>();
   private getTimeoutMs: number;
   private writeTimeoutMs: number;
   private redisGet: AbortableGet;
@@ -567,6 +569,10 @@ export default class RedisStringsHandler {
         }
         throw error;
       });
+      // Capture the shared GET before a concurrent set() can replace it.
+      const sharedRead = this.redisGetDeduplication
+        ? this.inMemoryDeduplicationCache.get(key)
+        : undefined;
       const serializedCacheEntry = await redisErrorHandler(
         'RedisStringsHandler.get(), operation: get' +
           (this.redisGetDeduplication ? 'deduplicated' : '') +
@@ -607,12 +613,6 @@ export default class RedisStringsHandler {
         );
         return null;
       }
-
-      debug(
-        'green',
-        'RedisStringsHandler.get() finished with result (cacheEntry)',
-        JSON.stringify(cacheEntry).substring(0, 200),
-      );
 
       if (!cacheEntry) {
         return null;
@@ -668,35 +668,31 @@ export default class RedisStringsHandler {
           // If we have a revalidation time for this tag and it's more recent than when
           // this cache entry was last modified, the entry is stale
           if (revalidationTime && revalidationTime > cacheEntry.lastModified) {
+            // Readers of the same GET need only one cleanup. A later GET
+            // for the same key has its own promise and can clean up again.
+            if (sharedRead) {
+              if (this.staleReads.has(sharedRead)) return null;
+              this.staleReads.add(sharedRead);
+            }
             const redisKey = this.keyPrefix + key;
 
-            // We don't await this cleanup since it can happen asynchronously in the background.
-            // The cache entry is already considered invalid at this point.
-            this.client
-              .unlink(redisKey)
-              .catch((err) => {
-                // Log error but don't retry deletion since the cache entry will likely be
-                // updated immediately after via set(). A retry could dangerously execute
-                // after the new value is set.
-                console.error(
-                  'Error occurred while unlinking stale data. Error was:',
-                  err,
-                );
-              })
-              .finally(async () => {
-                // Only FETCH reads clear the shared revalidation marker. A page/route
-                // entry and one or more nested FETCH entries can all be tagged with
-                // the same implicit tag; if a page/route read deleted the marker
-                // here, a not-yet-read FETCH entry sharing that tag would lose the
-                // only signal it has that it is stale (its own Redis key can still
-                // exist when the direct sharedTagsMap-based delete in
-                // revalidateTag() raced with this entry's set()). Only FETCH reads
-                // are the intended (and only) consumer of this marker, so only they
-                // retire it once observed.
-                if (ctx.kind === 'FETCH') {
-                  await this.revalidatedTagsMap.delete(tag);
-                }
-              });
+            // Remove only this key, and only while it still holds the stale
+            // value: a concurrent set() can already have written the
+            // replacement. Keep the tag record in revalidatedTagsMap, because
+            // every other entry under the tag needs it to see that it is
+            // stale. Keep the sharedTagsMap membership too: the replacement
+            // can own it, and the orphan cleanup removes it once the key is gone.
+            void compareAndUnlink(
+              this.client,
+              redisKey,
+              serializedCacheEntry,
+            ).catch((err) => {
+              if (sharedRead) this.staleReads.delete(sharedRead);
+              console.error(
+                'Error occurred while unlinking stale data. Error was:',
+                err,
+              );
+            });
 
             debug(
               'green',
@@ -828,12 +824,12 @@ export default class RedisStringsHandler {
       // pre seed data into deduplicated get client. This will reduce redis load by not requesting
       // the same value from redis which was just set. It also replaces a cached miss, so that reads
       // on this instance during the redis SET do not return the old result.
-      if (this.redisGetDeduplication) {
-        this.redisDeduplicationHandler.seedRequestReturn(
-          key,
-          serializedCacheEntry,
-        );
-      }
+      const seed = this.redisGetDeduplication
+        ? this.redisDeduplicationHandler.seedRequestReturn(
+            key,
+            serializedCacheEntry,
+          )
+        : undefined;
 
       const expireAt = resolveCacheEntryTtlSeconds(ctx, data, {
         estimateExpireAge: this.estimateExpireAge,
@@ -850,6 +846,12 @@ export default class RedisStringsHandler {
           ...(expireAt ? { EX: expireAt } : {}),
         }),
       );
+      // Redis did not store the value, so reads must not get it from the seed.
+      if (seed) {
+        setOperation.catch(() =>
+          this.redisDeduplicationHandler.forget(key, seed),
+        );
+      }
 
       // When the new value is in redis, remove the old copy from the in-memory deduplication cache
       // of every instance. Otherwise the other instances serve the old value for up to inMemoryCachingTime.
